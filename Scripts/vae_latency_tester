@@ -1,0 +1,166 @@
+from torchvision.models import resnet18
+import os
+import torch
+from torchvision import transforms
+from tqdm import tqdm
+from SceneConditionedVAE import SceneConditionedVAE
+import torch.nn.functional as F
+from PIL import Image
+from torch.utils.data import Dataset, DataLoader
+import pandas as pd
+import torch.nn as nn
+import numpy as np
+import csv
+
+IMG_SIZE = (128, 128)
+BASE_DIR = "/Users/pzhang/DashcamAnomaly"
+MODEL_PATH = os.path.join(BASE_DIR, "models/scene_vae.pth")
+TESTING_DIR = os.path.join(BASE_DIR, "testing_data", "frames")
+ANNOTATION_DIR = os.path.join(BASE_DIR, "testing_data", "annotations")
+OUTPUT_TEST_CSV = os.path.join(BASE_DIR, "vae_test_scores2.csv")
+TRAIN_LABEL_CSV = os.path.join(BASE_DIR, "Scripts/new_scene_labels.csv")
+BATCH_SIZE = 32
+
+# Load scene categories from Places365
+with open(os.path.join(BASE_DIR, "testing_data/categories_places365.txt")) as f:
+    scene_categories = [line.strip().split(" ")[0][3:] for line in f]
+
+# Load label_to_idx used during training
+def load_label_to_idx(csv_file):
+    label_set = set()
+    with open(csv_file, 'r') as f:
+        reader = csv.reader(f)
+        next(reader)  # skip header
+        for row in reader:
+            _, _, label = row
+            label_set.add(label.strip())
+    label_list = sorted(list(label_set))
+    return {label: idx for idx, label in enumerate(label_list)}
+
+label_to_idx = load_label_to_idx(TRAIN_LABEL_CSV)
+
+def load_places365_model():
+    model = resnet18(num_classes=365)
+    weight_path = os.path.join(BASE_DIR, "models/resnet18_places365.pth.tar")
+    checkpoint = torch.load(weight_path, map_location=torch.device('cpu'))
+    state_dict = {str.replace(k, 'module.', ''): v for k, v in checkpoint['state_dict'].items()}
+    model.load_state_dict(state_dict)
+    model.eval()
+    return model
+
+scene_transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+])
+
+# Modified to map to training scene index
+def detect_video_scene_label(video_folder, model):
+    for f in sorted(os.listdir(video_folder)):
+        if f.endswith(".jpg"):
+            frame_path = os.path.join(video_folder, f)
+            img = Image.open(frame_path).convert("RGB")
+            input_tensor = scene_transform(img).unsqueeze(0)
+            with torch.no_grad():
+                logit = model(input_tensor)
+            idx = torch.argmax(logit).item()
+            scene_name = scene_categories[idx]
+            return label_to_idx.get(scene_name, None)  # returns None if not found
+    return None
+
+class FrameDataset(Dataset):
+    def __init__(self, frame_root, scene_model):
+        self.samples = []
+        self.scene_model = scene_model
+
+        self.transform = transforms.Compose([
+            transforms.Resize(IMG_SIZE),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5]*3, [0.5]*3)
+        ])
+
+        self.video_scene_map = {}
+
+        for video_id in sorted(os.listdir(frame_root)):
+            folder = os.path.join(frame_root, video_id)
+            if os.path.isdir(folder):
+                scene_idx = detect_video_scene_label(folder, scene_model)
+                if scene_idx is None:
+                    continue  # skip scenes not seen during training
+                self.video_scene_map[video_id] = scene_idx
+                for f in sorted(os.listdir(folder)):
+                    if f.endswith(".jpg"):
+                        self.samples.append((video_id, os.path.join(folder, f), scene_idx))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        video_id, path, scene_idx = self.samples[idx]
+        img = Image.open(path).convert("RGB")
+        return video_id, path, self.transform(img), torch.tensor(scene_idx, dtype=torch.long)
+
+import time  # Add this at the top of your script if not already imported
+
+def score_frames(frame_root, output_csv, annotations_root=None):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    scene_model = load_places365_model()
+
+    dataset = FrameDataset(frame_root, scene_model)
+    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=False)
+
+    model = SceneConditionedVAE(num_scenes=len(label_to_idx))
+    model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
+    model.eval().to(device)
+
+    records = []
+    criterion = nn.MSELoss(reduction='none')
+
+    labels_lookup = {}
+    if annotations_root:
+        for f in os.listdir(annotations_root):
+            if f.endswith(".npy"):
+                labels_lookup[f.replace(".npy", "")] = np.load(os.path.join(annotations_root, f))
+
+    total_inference_time = 0.0
+    total_images = 0
+
+    with torch.no_grad():
+        for batch in tqdm(dataloader, desc=f"Scoring frames from {frame_root}"):
+            video_ids, paths, imgs, scenes = batch
+            imgs = imgs.to(device)
+            scenes = scenes.to(device)
+
+            start_time = time.perf_counter()
+            recons, _, _ = model(imgs, scenes)
+            torch.cuda.synchronize() if torch.cuda.is_available() else None  # Ensure accurate timing on GPU
+            end_time = time.perf_counter()
+
+            batch_time = end_time - start_time
+            total_inference_time += batch_time
+            total_images += imgs.size(0)
+
+            losses = criterion(recons, imgs)
+            per_image_loss = losses.view(losses.size(0), -1).mean(dim=1).cpu().numpy()
+
+            for vid, path, score in zip(video_ids, paths, per_image_loss):
+                label = None
+                if annotations_root and vid in labels_lookup:
+                    fname = os.path.basename(path)
+                    idx = int(fname.replace("frame_", "").replace(".jpg", "")) // 1
+                    if idx < len(labels_lookup[vid]):
+                        label = int(labels_lookup[vid][idx])
+                if annotations_root:
+                    records.append((vid, path, score, label))
+                else:
+                    records.append((vid, path, score))
+
+    df = pd.DataFrame(records, columns=["video_id", "frame_path", "anomaly_score", "label"] if annotations_root else ["video_id", "frame_path", "anomaly_score"])
+    df.to_csv(output_csv, index=False)
+    print(f"Saved scores to {output_csv}")
+
+    avg_latency_ms = (total_inference_time / total_images) * 1000
+    print(f"\nTotal inference time: {total_inference_time:.4f} seconds")
+    print(f"Average latency per image: {avg_latency_ms:.2f} ms")
+
+score_frames(TESTING_DIR, OUTPUT_TEST_CSV, annotations_root=ANNOTATION_DIR)

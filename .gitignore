@@ -1,0 +1,7 @@
+Testing_Data/
+Training_Data/
+Models/
+Logs/
+*.mp4
+*.mp3
+*.csv

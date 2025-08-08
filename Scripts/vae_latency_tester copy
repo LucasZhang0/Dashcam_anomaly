@@ -1,0 +1,109 @@
+import os
+import torch
+from torchvision import transforms
+from tqdm import tqdm
+from Unconditioned_vae import UnconditionalVAE
+import torch.nn.functional as F
+from PIL import Image
+from torch.utils.data import Dataset, DataLoader
+import pandas as pd
+import torch.nn as nn
+import numpy as np
+import time
+
+IMG_SIZE = (128, 128)
+BASE_DIR = "/Users/pzhang/DashcamAnomaly"
+MODEL_PATH = os.path.join(BASE_DIR, "models/uncond_vae.pth")  # Adjust if filename changes
+TESTING_DIR = os.path.join(BASE_DIR, "testing_data", "frames")
+ANNOTATION_DIR = os.path.join(BASE_DIR, "testing_data", "annotations")
+OUTPUT_TEST_CSV = os.path.join(BASE_DIR, "vae_test_scores2.csv")
+BATCH_SIZE = 32
+
+# === FrameDataset without scene labels ===
+class FrameDataset(Dataset):
+    def __init__(self, frame_root):
+        self.samples = []
+
+        self.transform = transforms.Compose([
+            transforms.Resize(IMG_SIZE),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5]*3, [0.5]*3)
+        ])
+
+        for video_id in sorted(os.listdir(frame_root)):
+            folder = os.path.join(frame_root, video_id)
+            if os.path.isdir(folder):
+                for f in sorted(os.listdir(folder)):
+                    if f.endswith(".jpg"):
+                        self.samples.append((video_id, os.path.join(folder, f)))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        video_id, path = self.samples[idx]
+        img = Image.open(path).convert("RGB")
+        return video_id, path, self.transform(img)
+
+# === Frame scoring function ===
+def score_frames(frame_root, output_csv, annotations_root=None):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    dataset = FrameDataset(frame_root)
+    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=False)
+
+    model = UnconditionalVAE(latent_dim=128)
+    model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
+    model.eval().to(device)
+
+    records = []
+    criterion = nn.MSELoss(reduction='none')
+
+    labels_lookup = {}
+    if annotations_root:
+        for f in os.listdir(annotations_root):
+            if f.endswith(".npy"):
+                labels_lookup[f.replace(".npy", "")] = np.load(os.path.join(annotations_root, f))
+
+    total_inference_time = 0.0
+    total_images = 0
+
+    with torch.no_grad():
+        for batch in tqdm(dataloader, desc=f"Scoring frames from {frame_root}"):
+            video_ids, paths, imgs = batch
+            imgs = imgs.to(device)
+
+            start_time = time.perf_counter()
+            recons, _, _ = model(imgs)
+            torch.cuda.synchronize() if torch.cuda.is_available() else None
+            end_time = time.perf_counter()
+
+            batch_time = end_time - start_time
+            total_inference_time += batch_time
+            total_images += imgs.size(0)
+
+            losses = criterion(recons, imgs)
+            per_image_loss = losses.view(losses.size(0), -1).mean(dim=1).cpu().numpy()
+
+            for vid, path, score in zip(video_ids, paths, per_image_loss):
+                label = None
+                if annotations_root and vid in labels_lookup:
+                    fname = os.path.basename(path)
+                    idx = int(fname.replace("frame_", "").replace(".jpg", ""))
+                    if idx < len(labels_lookup[vid]):
+                        label = int(labels_lookup[vid][idx])
+                if annotations_root:
+                    records.append((vid, path, score, label))
+                else:
+                    records.append((vid, path, score))
+
+    df = pd.DataFrame(records, columns=["video_id", "frame_path", "anomaly_score", "label"] if annotations_root else ["video_id", "frame_path", "anomaly_score"])
+    df.to_csv(output_csv, index=False)
+    print(f"Saved scores to {output_csv}")
+
+    avg_latency_ms = (total_inference_time / total_images) * 1000
+    print(f"\nTotal inference time: {total_inference_time:.4f} seconds")
+    print(f"Average latency per image: {avg_latency_ms:.2f} ms")
+
+# === Run scoring ===
+score_frames(TESTING_DIR, OUTPUT_TEST_CSV, annotations_root=ANNOTATION_DIR)
